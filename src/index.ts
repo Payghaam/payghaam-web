@@ -1,4 +1,5 @@
 import { ApiClient, DEFAULT_BASE_URL, PayghaamApiError } from "./api-client.js";
+import { ChannelRegistry, IdentifyBatcher, type IdentifyBatch, type StorageLike, type Subscription } from "./channels.js";
 import { TapDispatcher, normalizeTapPayload } from "./taps.js";
 import { serializeSubscription, urlBase64ToUint8Array } from "./vapid.js";
 import type {
@@ -17,6 +18,7 @@ export { PayghaamApiError, DEFAULT_BASE_URL } from "./api-client.js";
 export { serializeSubscription, urlBase64ToUint8Array } from "./vapid.js";
 
 const STORAGE_KEY = "payghaam:externalId";
+const WEB_PUSH_KEY = "payghaam:webPush";
 const SDK_NAME = "web";
 
 class PayghaamWeb {
@@ -30,6 +32,8 @@ class PayghaamWeb {
   private tagDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private tagDebounceMs = 300;
   private tagFlushPromise: Promise<void> | null = null;
+  private registry = new ChannelRegistry(null);
+  private batcher = new IdentifyBatcher((batch) => this.sendIdentify(batch));
 
   /**
    * Required once, as early as possible.
@@ -51,6 +55,8 @@ class PayghaamWeb {
     this.config = { serviceWorkerPath: "/payghaam-sw.js", ...config, apiKey };
     this.tagDebounceMs = config.tagDebounceMs ?? 300;
     this.api = new ApiClient(apiKey, config.baseUrl);
+    this.registry = new ChannelRegistry(safeStorage());
+    this.batcher = new IdentifyBatcher((batch) => this.sendIdentify(batch));
     this.externalId = readStoredExternalId();
     this.listenForTaps();
     this.listenForLifecycleFlush();
@@ -86,7 +92,12 @@ class PayghaamWeb {
     if (!id) throw new Error("Payghaam: externalId is required");
     this.externalId = id;
     writeStoredExternalId(id);
-    await this.api?.identify(id, identityHash).catch((e) => this.warn("identify failed", e));
+    if (!this.api) return;
+    // Sent now, not after the batching window: callers expect the identify to
+    // be underway when login resolves. The browser's push subscription, if it
+    // has one, rides along (see sendIdentify).
+    await this.batcher.stage({ externalId: id }, { identityHash });
+    await this.batcher.flush().catch((e) => this.warn("identify failed", e));
   }
 
   /**
@@ -101,6 +112,9 @@ class PayghaamWeb {
     if (this.externalId && Object.keys(this.pendingTags).length > 0) {
       void this.flushTags();
     }
+    // A pending batch carries its own user, so it still goes to the one
+    // logging out.
+    void this.batcher.flush().catch(() => undefined);
     this.externalId = null;
     try {
       localStorage.removeItem(STORAGE_KEY);
@@ -224,15 +238,23 @@ class PayghaamWeb {
       if (!serialized) {
         return { ok: false, reason: "subscribe_failed", detail: "subscription is missing its keys" };
       }
+      const channel: Subscription = {
+        type: "WEB_PUSH",
+        token: serialized.endpoint,
+        webP256dh: serialized.p256dh,
+        webAuth: serialized.auth,
+        deviceOs: navigator.userAgent,
+        sdk: SDK_NAME,
+      };
+      rememberWebPush(channel);
       if (!this.externalId) {
         // Anonymous subscribers cannot be addressed. Better to say so than to
         // register a row nothing can ever target.
         this.warn("requestPushPermission before login — call login() first");
-      } else {
-        await this.api.registerSubscription(this.externalId, serialized, {
-          deviceOs: navigator.userAgent,
-          sdk: SDK_NAME,
-        });
+      } else if (!this.registry.isFresh(this.externalId, channel.type, channel.token)) {
+        // Sites commonly call this on every page load; an endpoint already
+        // registered for this user today needs no request.
+        await this.batcher.add({ externalId: this.externalId }, { channel });
       }
       return { ok: true, endpoint: serialized.endpoint };
     } catch (err) {
@@ -257,6 +279,9 @@ class PayghaamWeb {
     const registration = this.registration ?? (await navigator.serviceWorker?.getRegistration());
     const sub = await registration?.pushManager.getSubscription();
     if (!sub) return;
+    // A later re-subscribe must reach the server even with the same endpoint.
+    if (this.externalId) this.registry.forget(this.externalId, "WEB_PUSH");
+    forgetWebPush();
     await this.api?.optOut(sub.endpoint).catch((e) => this.warn("optOut failed", e));
     await sub.unsubscribe().catch(() => undefined);
   }
@@ -313,6 +338,27 @@ class PayghaamWeb {
     });
   }
 
+  /**
+   * One identify carrying the batch's channels. The browser's last known push
+   * subscription rides along for the current user: delivery picks the endpoint
+   * with the newest `lastActiveAt`, and only a registration bumps it, so
+   * skipping unchanged endpoints without this would let a browser registered
+   * once outrank the one in daily use.
+   */
+  private async sendIdentify(batch: IdentifyBatch): Promise<void> {
+    if (!this.api) return;
+    const channels = new Map(batch.channels);
+    const known = readWebPush();
+    const externalId = batch.identity.externalId;
+    if (!externalId) return;
+    if (!channels.has("WEB_PUSH") && known && externalId === this.externalId) {
+      channels.set("WEB_PUSH", known);
+    }
+    const subscriptions = [...channels.keys()].sort().map((type) => channels.get(type)!);
+    await this.api.identify(externalId, batch.identityHash, subscriptions);
+    this.registry.markSent(externalId, subscriptions);
+  }
+
   private warn(message: string, err?: unknown): void {
     if (this.config?.quiet) return;
     // eslint-disable-next-line no-console
@@ -325,6 +371,39 @@ function readStoredExternalId(): string | null {
     return localStorage.getItem(STORAGE_KEY);
   } catch {
     return null;
+  }
+}
+
+function safeStorage(): StorageLike | null {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function rememberWebPush(channel: Subscription): void {
+  try {
+    localStorage.setItem(WEB_PUSH_KEY, JSON.stringify(channel));
+  } catch {
+    // Storage blocked: login just won't carry the endpoint.
+  }
+}
+
+function readWebPush(): Subscription | null {
+  try {
+    const raw = localStorage.getItem(WEB_PUSH_KEY);
+    return raw ? (JSON.parse(raw) as Subscription) : null;
+  } catch {
+    return null;
+  }
+}
+
+function forgetWebPush(): void {
+  try {
+    localStorage.removeItem(WEB_PUSH_KEY);
+  } catch {
+    // Nothing stored, or storage blocked.
   }
 }
 

@@ -1,4 +1,4 @@
-import type { SerializedSubscription } from "./vapid.js";
+import type { Subscription } from "./channels.js";
 
 export const DEFAULT_BASE_URL = "https://api.payghaam.com/api";
 
@@ -50,32 +50,16 @@ export class ApiClient {
     return res.status === 204 ? null : res.json().catch(() => null);
   }
 
-  identify(externalId: string, identityHash?: string): Promise<unknown> {
+  /**
+   * `subscriptions` carries every channel for this user in the same request:
+   * the server upserts each one in the transaction it uses for
+   * /sdk/subscriptions, so registering push alongside login costs no extra call.
+   */
+  identify(externalId: string, identityHash?: string, subscriptions?: Subscription[]): Promise<unknown> {
     return this.request("/sdk/users", "POST", {
       externalId,
       ...(identityHash ? { identityHash } : {}),
-    });
-  }
-
-  /**
-   * Register the browser subscription.
-   *
-   * `token` carries the endpoint URL. That is not a naming accident — the
-   * server stores every channel's address in one column, and for web push the
-   * address *is* the endpoint. The two keys ride alongside it.
-   */
-  registerSubscription(
-    externalId: string,
-    sub: SerializedSubscription,
-    meta: { deviceOs?: string; sdk?: string } = {},
-  ): Promise<unknown> {
-    return this.request("/sdk/subscriptions", "POST", {
-      externalId,
-      type: "WEB_PUSH",
-      token: sub.endpoint,
-      webP256dh: sub.p256dh,
-      webAuth: sub.auth,
-      ...meta,
+      ...(subscriptions?.length ? { subscriptions } : {}),
     });
   }
 
