@@ -101,7 +101,7 @@ Reserved keys: `ek_message_id`, `ek_url`, `ek_image`.
 | --- | --- |
 | `initialize(config)` | Required once. Only `apiKey` is mandatory. |
 | `isSupported()` | Whether this browser can do web push at all |
-| `login(externalId, identityHash?)` | Identify the user. Persisted across reloads. |
+| `login(externalId, identityHash?)` | Identify the user. Persisted across reloads, with the hash. |
 | `logout()` | Forget the user locally. Does **not** unsubscribe. |
 | `trackEvent(name, properties?)` | Track an event |
 | `addTag(key, value)` / `addTags(tags)` | Update profile tags |
@@ -109,6 +109,22 @@ Reserved keys: `ek_message_id`, `ek_url`, `ek_image`.
 | `permissionState()` | Current permission without prompting |
 | `optOut()` | Unsubscribe this browser and record the opt-out |
 | `onNotificationOpened(handler)` | Taps. Returns an unsubscribe function. |
+
+### Identity Verification
+
+If Identity Verification is on for the project, every request that names a
+user must prove it. Compute `HMAC-SHA256(externalId, identity secret)` as hex
+on your server, hand it to the page, and pass it to `login`:
+
+```ts
+await Payghaam.login(user.id, user.payghaamHash);
+```
+
+The SDK keeps the hash with the user id, so it survives a reload, and sends
+it as the `X-Payghaam-Identity-Hash` header on identify, tag and event
+requests. `logout()` clears it. Before 0.1.3 the SDK sent the hash in the
+request body, where the API never read it, so verified projects rejected
+those requests.
 
 `requestPushPermission()` returns a discriminated result rather than throwing:
 

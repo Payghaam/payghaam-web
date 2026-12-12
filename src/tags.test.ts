@@ -61,7 +61,7 @@ describe("Tag Debouncing and Batching", () => {
       plan: "pro",
       seats: 5,
       country: "US",
-    });
+    }, null);
   });
 
   it("overwrites duplicate tag keys with latest value in the batch", async () => {
@@ -75,7 +75,7 @@ describe("Tag Debouncing and Batching", () => {
     expect(updateTagsSpy).toHaveBeenCalledTimes(1);
     expect(updateTagsSpy).toHaveBeenCalledWith("user-102", {
       status: "active",
-    });
+    }, null);
   });
 
   it("merges dictionary from addTags with individual addTag calls", async () => {
@@ -91,7 +91,7 @@ describe("Tag Debouncing and Batching", () => {
       theme: "dark",
       role: "admin",
       notifications_enabled: true,
-    });
+    }, null);
   });
 
   it("immediately flushes when flushTags() is called without waiting for timer", async () => {
@@ -105,7 +105,7 @@ describe("Tag Debouncing and Batching", () => {
     expect(updateTagsSpy).toHaveBeenCalledTimes(1);
     expect(updateTagsSpy).toHaveBeenCalledWith("user-104", {
       source: "campaign_123",
-    });
+    }, null);
   });
 
   it("flushes pending tags before logging out", async () => {
@@ -119,6 +119,6 @@ describe("Tag Debouncing and Batching", () => {
     expect(updateTagsSpy).toHaveBeenCalledTimes(1);
     expect(updateTagsSpy).toHaveBeenCalledWith("user-105", {
       score: 99,
-    });
+    }, null);
   });
 });

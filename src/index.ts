@@ -18,6 +18,9 @@ export { PayghaamApiError, DEFAULT_BASE_URL } from "./api-client.js";
 export { serializeSubscription, urlBase64ToUint8Array } from "./vapid.js";
 
 const STORAGE_KEY = "payghaam:externalId";
+// Stored beside the external id because the id survives a reload: without the
+// hash, every request after one would name a user it could not prove.
+const IDENTITY_HASH_KEY = "payghaam:identityHash";
 const WEB_PUSH_KEY = "payghaam:webPush";
 const SDK_NAME = "web";
 
@@ -25,6 +28,7 @@ class PayghaamWeb {
   private config: PayghaamConfig | null = null;
   private api: ApiClient | null = null;
   private externalId: string | null = null;
+  private identityHash: string | null = null;
   private registration: ServiceWorkerRegistration | null = null;
   private readonly taps = new TapDispatcher();
   private listening = false;
@@ -58,6 +62,7 @@ class PayghaamWeb {
     this.registry = new ChannelRegistry(safeStorage());
     this.batcher = new IdentifyBatcher((batch) => this.sendIdentify(batch));
     this.externalId = readStoredExternalId();
+    this.identityHash = this.externalId ? readStored(IDENTITY_HASH_KEY) : null;
     this.listenForTaps();
     this.listenForLifecycleFlush();
   }
@@ -86,17 +91,29 @@ class PayghaamWeb {
     );
   }
 
-  /** Identify the current user. Persisted, so a reload keeps the identity. */
+  /**
+   * Identify the current user. Persisted, so a reload keeps the identity.
+   *
+   * On a project with Identity Verification on, pass `identityHash`: the
+   * HMAC-SHA256 of `externalId` your server computes with the project's
+   * secret. It is kept with the id and sent on every request that names the
+   * user. Logging in again as the same user without one keeps the stored hash;
+   * a different user starts without one.
+   */
   async login(externalId: string, identityHash?: string): Promise<void> {
     const id = externalId?.trim();
     if (!id) throw new Error("Payghaam: externalId is required");
+    const hash =
+      identityHash?.trim() || (id === this.externalId ? this.identityHash : null) || null;
     this.externalId = id;
+    this.identityHash = hash;
     writeStoredExternalId(id);
+    writeStored(IDENTITY_HASH_KEY, hash);
     if (!this.api) return;
     // Sent now, not after the batching window: callers expect the identify to
     // be underway when login resolves. The browser's push subscription, if it
     // has one, rides along (see sendIdentify).
-    await this.batcher.stage({ externalId: id }, { identityHash });
+    await this.batcher.stage({ externalId: id }, hash ? { identityHash: hash } : {});
     await this.batcher.flush().catch((e) => this.warn("identify failed", e));
   }
 
@@ -116,6 +133,8 @@ class PayghaamWeb {
     // logging out.
     void this.batcher.flush().catch(() => undefined);
     this.externalId = null;
+    this.identityHash = null;
+    writeStored(IDENTITY_HASH_KEY, null);
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -126,7 +145,7 @@ class PayghaamWeb {
   async trackEvent(name: string, properties?: Record<string, unknown>): Promise<void> {
     if (!name?.trim()) throw new Error("Payghaam: event name is required");
     await this.api
-      ?.trackEvent(this.externalId, name.trim(), properties)
+      ?.trackEvent(this.externalId, name.trim(), properties, this.identityHash)
       .catch((e) => this.warn("trackEvent failed", e));
   }
 
@@ -181,7 +200,9 @@ class PayghaamWeb {
     if (!this.externalId || Object.keys(tags).length === 0) {
       return;
     }
-    await this.api?.updateTags(this.externalId, tags).catch((e) => this.warn("addTags failed", e));
+    await this.api
+      ?.updateTags(this.externalId, tags, this.identityHash)
+      .catch((e) => this.warn("addTags failed", e));
   }
 
   /**
@@ -355,7 +376,10 @@ class PayghaamWeb {
       channels.set("WEB_PUSH", known);
     }
     const subscriptions = [...channels.keys()].sort().map((type) => channels.get(type)!);
-    await this.api.identify(externalId, batch.identityHash, subscriptions);
+    // The batch's own hash when it has one (login); otherwise the stored one,
+    // but only while the batch's user is still the current one.
+    const hash = batch.identityHash ?? (externalId === this.externalId ? this.identityHash : null);
+    await this.api.identify(externalId, hash, subscriptions);
     this.registry.markSent(externalId, subscriptions);
   }
 
@@ -371,6 +395,24 @@ function readStoredExternalId(): string | null {
     return localStorage.getItem(STORAGE_KEY);
   } catch {
     return null;
+  }
+}
+
+function readStored(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+/** Write, or remove when `value` is null. */
+function writeStored(key: string, value: string | null): void {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch {
+    // Storage blocked: the value lives in memory for this page only.
   }
 }
 
